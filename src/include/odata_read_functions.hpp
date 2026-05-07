@@ -144,7 +144,13 @@ private:
     // content into FromEntitySetClient would later trigger a redundant bare
     // GET inside PrefetchFirstPage — which against SAP ODP returns the entire
     // dataset and inflates the result by N×.
-    void BufferFirstPageFromResponse(std::shared_ptr<ODataEntitySetResponse> response);
+    //
+    // suppress_next_page: when true, HasNextPage is forced to false regardless
+    // of whether the response carries a next-link. Use this when the caller
+    // owns all cross-page navigation (e.g. the ODP orchestrator) and the inner
+    // bind_data must not attempt its own follow-up GET.
+    void BufferFirstPageFromResponse(std::shared_ptr<ODataEntitySetResponse> response,
+                                     bool suppress_next_page = false);
 
     // FetchNextResult helper methods
     void EnsureInitialized();

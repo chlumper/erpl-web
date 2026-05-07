@@ -1648,12 +1648,17 @@ duckdb::unique_ptr<ODataReadBindData> ODataReadBindData::FromEntitySetClient(
     // pre-fetched page in (e.g. the ODP streaming path) trigger
     // PrefetchFirstPage → odata_client->Get() with no query string, which
     // SAP ODP answers with the entire dataset, inflating results N×.
+    //
+    // suppress_next_page=true: the caller already captured any __next link and
+    // owns all cross-page navigation. Leaving HasNextPage=true here would cause
+    // FetchAdditionalPagesIfNeeded to fire a raw odata_client->Get(), bypassing
+    // the ODQ subscription context and maxpagesize for pages < STANDARD_VECTOR_SIZE.
     try {
       auto synthetic = std::make_shared<ODataEntitySetResponse>(
           std::make_unique<HttpResponse>(HttpMethod::GET, HttpUrl(client->Url()),
                                          200, "application/json", initial_content),
           client->GetODataVersion());
-      bind_data->BufferFirstPageFromResponse(synthetic);
+      bind_data->BufferFirstPageFromResponse(synthetic, /*suppress_next_page=*/true);
     } catch (const std::exception &e) {
       ERPL_TRACE_DEBUG(
           "ODATA_READ_BIND",
@@ -2607,7 +2612,8 @@ void ODataReadBindData::PrefetchFirstPage() {
 }
 
 void ODataReadBindData::BufferFirstPageFromResponse(
-    std::shared_ptr<ODataEntitySetResponse> response) {
+    std::shared_ptr<ODataEntitySetResponse> response,
+    bool suppress_next_page) {
     if (!response) {
         ERPL_TRACE_WARN("ODATA_READ_BIND",
                         "BufferFirstPageFromResponse: no response received");
@@ -2649,7 +2655,7 @@ void ODataReadBindData::BufferFirstPageFromResponse(
 
     auto page_rows = response->ToRows(all_result_names_local, all_result_types_local);
     row_buffer->AddRows(std::move(page_rows));
-    row_buffer->SetHasNextPage(response->NextUrl().has_value());
+    row_buffer->SetHasNextPage(!suppress_next_page && response->NextUrl().has_value());
     first_page_cached_ = true;
 }
 
