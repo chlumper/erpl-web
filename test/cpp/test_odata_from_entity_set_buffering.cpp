@@ -139,3 +139,118 @@ TEST_CASE("FromEntitySetClient - empty initial_content leaves data to be fetched
     auto bind_data = ODataReadBindData::FromEntitySetClient(MakeClient(ODataVersion::V4), "");
     REQUIRE(bind_data->HasMoreResults());
 }
+
+// ============================================================================
+// Row-count assertions — the core symptom of the duplication bug is N rows
+// becoming 2N. None of the tests above count rows, so a future double-buffer
+// regression would pass undetected without these.
+// ============================================================================
+
+TEST_CASE("FromEntitySetClient - exactly 2 rows buffered from V4 initial_content, not 4") {
+    SeedEdmCache();
+    auto bind_data = ODataReadBindData::FromEntitySetClient(
+        MakeClient(ODataVersion::V4), TWO_ROW_V4_JSON);
+
+    duckdb::DataChunk chunk;
+    chunk.Initialize(duckdb::Allocator::DefaultAllocator(), bind_data->GetResultTypes());
+    bind_data->FetchNextResult(chunk);
+    REQUIRE(chunk.size() == 2);
+}
+
+TEST_CASE("FromEntitySetClient - exactly 2 rows buffered from V2 initial_content, not 4") {
+    SeedEdmCache();
+    auto bind_data = ODataReadBindData::FromEntitySetClient(
+        MakeClient(ODataVersion::V2), TWO_ROW_V2_JSON);
+
+    duckdb::DataChunk chunk;
+    chunk.Initialize(duckdb::Allocator::DefaultAllocator(), bind_data->GetResultTypes());
+    bind_data->FetchNextResult(chunk);
+    REQUIRE(chunk.size() == 2);
+}
+
+// ============================================================================
+// Multi-page scenario: ODP orchestrator creates a fresh FromEntitySetClient
+// bind_data per ODQ page. Each bind_data must buffer only its own rows.
+// ============================================================================
+
+TEST_CASE("FromEntitySetClient - second page bind_data buffers only its own rows") {
+    SeedEdmCache();
+    auto client = MakeClient(ODataVersion::V2);
+
+    // Page 1
+    auto bind1 = ODataReadBindData::FromEntitySetClient(client, TWO_ROW_V2_JSON);
+    duckdb::DataChunk chunk1;
+    chunk1.Initialize(duckdb::Allocator::DefaultAllocator(), bind1->GetResultTypes());
+    bind1->FetchNextResult(chunk1);
+    REQUIRE(chunk1.size() == 2);
+
+    // Page 2 — fresh bind_data, same client
+    auto bind2 = ODataReadBindData::FromEntitySetClient(client, TWO_ROW_V2_JSON);
+    duckdb::DataChunk chunk2;
+    chunk2.Initialize(duckdb::Allocator::DefaultAllocator(), bind2->GetResultTypes());
+    bind2->FetchNextResult(chunk2);
+    REQUIRE(chunk2.size() == 2);  // not 4 — no carry-over from page 1
+}
+
+// ============================================================================
+// Delta link on last page: the final ODQ page carries __delta instead of
+// __next. The bind_data must signal end-of-data after consuming it.
+// ============================================================================
+
+// SAP ODP V2 final page: has __delta (delta token), no __next.
+static const std::string LAST_PAGE_V2_JSON = R"({
+  "d": {
+    "results": [
+      {"id": "3", "name": "Carol"}
+    ],
+    "__delta": "https://sap.example.invalid/odata/...?!deltatoken='D20260505131906_000023'"
+  }
+})";
+
+TEST_CASE("FromEntitySetClient - delta link on last page: HasMoreResults is false after consume") {
+    SeedEdmCache();
+    auto bind_data = ODataReadBindData::FromEntitySetClient(
+        MakeClient(ODataVersion::V2), LAST_PAGE_V2_JSON);
+
+    duckdb::DataChunk chunk;
+    chunk.Initialize(duckdb::Allocator::DefaultAllocator(), bind_data->GetResultTypes());
+    bind_data->FetchNextResult(chunk);
+    REQUIRE(chunk.size() == 1);
+    REQUIRE_FALSE(bind_data->HasMoreResults());
+}
+
+// ============================================================================
+// __next inside initial_content: the ODP orchestrator owns cross-page
+// navigation via pending_next_url_. The inner bind_data must NOT fire a live
+// odata_client->Get() for pages with fewer than STANDARD_VECTOR_SIZE rows.
+//
+// If HasNextPage is left true after buffering initial_content, then
+// FetchAdditionalPagesIfNeeded fires when row_buffer < 2048, triggering a
+// raw GET that bypasses the ODQ subscription and maxpagesize constraint.
+//
+// Observable proof: 1 row < 2048 forces FetchAdditionalPagesIfNeeded to run.
+// If it issues a real request it hits 127.0.0.1:65534 → ECONNREFUSED → throws.
+// ============================================================================
+
+static const std::string SINGLE_ROW_WITH_NEXT_V2_JSON = R"({
+  "d": {
+    "results": [
+      {"id": "1", "name": "Alice"}
+    ],
+    "__next": "http://127.0.0.1:65534/TestService/Customers?$skiptoken=1"
+  }
+})";
+
+TEST_CASE("FromEntitySetClient - __next in initial_content: inner bind_data must not issue live GET") {
+    SeedEdmCache();
+    auto bind_data = ODataReadBindData::FromEntitySetClient(
+        MakeClient(ODataVersion::V2), SINGLE_ROW_WITH_NEXT_V2_JSON);
+
+    duckdb::DataChunk chunk;
+    chunk.Initialize(duckdb::Allocator::DefaultAllocator(), bind_data->GetResultTypes());
+
+    // 1 row < STANDARD_VECTOR_SIZE: FetchAdditionalPagesIfNeeded fires if
+    // HasNextPage=true. A live request would hit the closed port and throw.
+    REQUIRE_NOTHROW(bind_data->FetchNextResult(chunk));
+    REQUIRE(chunk.size() == 1);
+}
